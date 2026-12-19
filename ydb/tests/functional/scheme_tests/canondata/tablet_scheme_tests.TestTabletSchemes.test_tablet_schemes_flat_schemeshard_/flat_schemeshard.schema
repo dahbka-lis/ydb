@@ -5553,6 +5553,16 @@
                 "ColumnId": 63,
                 "ColumnName": "HnswProbeRound",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 64,
+                "ColumnName": "ExpectedTableSchemaVersion",
+                "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 65,
+                "ColumnName": "ColumnBuildTargetName",
+                "ColumnType": "Utf8"
             }
         ],
         "ColumnsDropped": [],
@@ -5621,7 +5631,9 @@
                     60,
                     61,
                     62,
-                    63
+                    63,
+                    64,
+                    65
                 ],
                 "RoomID": 0,
                 "Codec": 0,
