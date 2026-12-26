@@ -1685,7 +1685,7 @@ void TQueryExecutionStats::ExportAggExecStats(TAggExecStat* metrics) {
     ui64 hopLateEventsCount = 0;
 
     for (const auto& [stageId, stageStat] : StageStats) {
-        memoryUsageBytes += stageStat.MaxMemoryUsage.Sum;
+        memoryUsageBytes += stageStat.MemoryUsage.Sum;
         tasksCount += stageStat.Task2Index.size();
         for (auto b : stageStat.IngressBytes) {
             inputBytes += b;

@@ -990,9 +990,7 @@ TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TD
                 if ((*stat)->HasSourceCpuTimeUs()) {
                     FillAggrStat(stats, (*stat)->GetSourceCpuTimeUs(), "SourceCpuTimeUs");
                 }
-                if ((*stat)->HasMemoryUsageMB()) {
-                    FillAggrStat(stats, (*stat)->GetMemoryUsageMB(), "MemoryUsageMB");
-                }
+                FillAggrStat(stats, (*stat)->GetMemoryUsageMB(), "MemoryUsageMB");
                 if ((*stat)->HasMaxMemoryUsage()) {
                     FillAggrStat(stats, (*stat)->GetMaxMemoryUsage(), "MaxMemoryUsage");
                 }

@@ -350,6 +350,9 @@ struct TNodeExecutionStats {
 
     THistoryStats<TGlobalMemoryUsage> GlobalMemoryUsage;
 
+    TNodeExecutionStats() {
+        MemoryUsage.Scale = 1_MB;
+    }
     void Resize(ui32 taskCount);
     void SetHistorySampleCount(ui32 historySampleCount);
     void UpdateStats(const NYql::NDqProto::TDqTaskStats& taskStats, NYql::NDqProto::EComputeState state, ui64 memoryUsage, ui64 maxMemoryUsage);
