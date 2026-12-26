@@ -1427,6 +1427,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
     Y_UNIT_TEST(RebuildGlobalSyncAtPathDepthLimit) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableRebuildGlobalSyncIndexes(true);
         ui64 txId = 100;
         TSchemeLimits limits;
         limits.MaxDepth = 2;
