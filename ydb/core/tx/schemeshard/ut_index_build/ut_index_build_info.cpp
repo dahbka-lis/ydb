@@ -3,6 +3,8 @@
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
 #include <ydb/core/ydb_convert/table_description.h>
 
+#include <google/protobuf/util/message_differencer.h>
+
 using namespace NKikimr;
 using namespace NSchemeShard;
 using namespace NSchemeShardUT_Private;
@@ -51,9 +53,126 @@ NKikimrSchemeOp::TIndexCreationConfig MakeCreationConfig(EDescription kind) {
     return config;
 }
 
+NKikimrSchemeOp::TDefaultExpressionColumnDescription MakeGeneratedExpression() {
+    NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
+    expression.SetExprText("key + 1");
+    expression.SetExprTextVersion(1);
+    expression.AddDependencyColumnNames("key");
+    expression.AddDependencyColumnNames("other");
+    expression.SetStored(true);
+    expression.SetWritable(false);
+    return expression;
+}
+
+class TTxPersistColumnBuild final : public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {
+public:
+    TTxPersistColumnBuild(TSchemeShard* schemeShard, const TIndexBuildInfo& build, bool& committed)
+        : TBase(schemeShard)
+        , Build(build)
+        , Committed(committed)
+    {}
+
+    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        NIceDb::TNiceDb db(txc.DB);
+        Self->PersistCreateBuildIndex(db, Build);
+        Self->PersistBuildIndexState(db, Build);
+        return true;
+    }
+
+    void Complete(const TActorContext&) override {
+        Committed = true;
+    }
+
+private:
+    const TIndexBuildInfo& Build;
+    bool& Committed;
+};
+
 }
 
 Y_UNIT_TEST_SUITE(IndexBuildInfoTest) {
+    Y_UNIT_TEST_FLAG(GeneratedSettingsSurviveRestart, DropSource) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto tabletId = TTestTxConfig::SchemeShard;
+        TestCreateTable(runtime, 100, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "other" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, 100);
+        const auto table = DescribePath(runtime, "/MyRoot/Table");
+        const auto getSchemeShard = [&] {
+            auto* shard = dynamic_cast<TSchemeShard*>(runtime.FindActor(ResolveTablet(runtime, tabletId)));
+            UNIT_ASSERT(shard);
+            return shard;
+        };
+        auto* shard = getSchemeShard();
+        const auto expression = MakeGeneratedExpression();
+        const TString targetName = "/MyRoot/OriginalTable";
+        const TString program = "private execution program";
+        constexpr ui64 buildId = 101;
+        constexpr ui32 columnId = 7;
+        constexpr ui64 schemaVersion = 42;
+        TIndexBuildInfo build;
+        build.Id = TIndexBuildId(buildId);
+        build.BuildKind = TIndexBuildInfo::EBuildKind::BuildColumns;
+        build.TablePathId = TPathId(tabletId, table.GetPathDescription().GetSelf().GetPathId());
+        build.DomainPathId = shard->RootPathId();
+        // Use a terminal build to exercise storage without enabling the generated build lifecycle.
+        build.State = TIndexBuildInfo::EState::Done;
+        build.ExpectedTableSchemaVersion = schemaVersion;
+        build.TargetName = targetName;
+        Ydb::TypedValue output;
+        output.mutable_type()->set_type_id(Ydb::Type::UINT32);
+        auto& column = build.BuildColumns.emplace_back("generated", output, true, "default");
+        column.ColumnId = columnId;
+        column.DefaultFromExpression.ConstructInPlace(expression);
+        column.GeneratedProgram = program;
+
+        auto* executor = dynamic_cast<NTabletFlatExecutor::NFlatExecutorSetup::IExecutor*>(
+            runtime.FindActor(shard->ExecutorID()));
+        UNIT_ASSERT(executor);
+        bool committed = false;
+        runtime.RunCall([&] { return executor->Enqueue(new TTxPersistColumnBuild(shard, build, committed)); });
+        runtime.WaitFor("column build settings commit", [&] { return committed; }, TDuration::Seconds(30));
+
+        if (DropSource) {
+            TestDropTable(runtime, 102, "/MyRoot", "Table");
+            env.TestWaitNotification(runtime, 102);
+            runtime.WaitFor("source path cleanup", [&] { return !shard->PathsById.contains(build.TablePathId); },
+                TDuration::Seconds(30));
+        }
+        RebootTablet(runtime, tabletId, runtime.AllocateEdgeActor());
+
+        const auto& restored = *getSchemeShard()->IndexBuilds.at(build.Id);
+        UNIT_ASSERT(!restored.IsBroken);
+        UNIT_ASSERT_VALUES_EQUAL(restored.ExpectedTableSchemaVersion, schemaVersion);
+        UNIT_ASSERT_VALUES_EQUAL(restored.TargetName, targetName);
+        UNIT_ASSERT_VALUES_EQUAL(restored.BuildColumns.size(), 1u);
+        const auto& restoredColumn = restored.BuildColumns.front();
+        UNIT_ASSERT_VALUES_EQUAL(restoredColumn.ColumnId, columnId);
+        UNIT_ASSERT(restoredColumn.DefaultFromExpression);
+        UNIT_ASSERT(NProtoBuf::util::MessageDifferencer::Equals(*restoredColumn.DefaultFromExpression, expression));
+        UNIT_ASSERT_VALUES_EQUAL(restoredColumn.GeneratedProgram, program);
+
+        const auto get = TestGetBuildIndex(runtime, tabletId, "/MyRoot", buildId);
+        const auto list = TestListBuildIndex(runtime, tabletId, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(list.EntriesSize(), 1u);
+        UNIT_ASSERT(NProtoBuf::util::MessageDifferencer::Equals(get.GetIndexBuild(), list.GetEntries(0)));
+        const auto& settings = get.GetIndexBuild().GetSettings();
+        UNIT_ASSERT_VALUES_EQUAL(settings.source_path(), DropSource ? targetName : TString("/MyRoot/Table"));
+        const auto& operation = settings.column_build_operation();
+        UNIT_ASSERT_VALUES_EQUAL(operation.GetTable(), targetName);
+        UNIT_ASSERT_VALUES_EQUAL(operation.column_size(), 1);
+        const auto& reportedColumn = operation.column(0);
+        UNIT_ASSERT_VALUES_EQUAL(reportedColumn.GetColumnId(), columnId);
+        UNIT_ASSERT(reportedColumn.has_default_from_expression());
+        UNIT_ASSERT(NProtoBuf::util::MessageDifferencer::Equals(reportedColumn.default_from_expression(), expression));
+        UNIT_ASSERT(!reportedColumn.HasGeneratedProgram());
+    }
+
     Y_UNIT_TEST(GeneratedMetadataInGetAndList) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -79,14 +198,8 @@ Y_UNIT_TEST_SUITE(IndexBuildInfoTest) {
         auto& column = info->BuildColumns.front();
         column.ColumnId = 7;
         column.GeneratedProgram = "private execution program";
-        column.DefaultFromExpression.ConstructInPlace();
-        auto& expression = *column.DefaultFromExpression;
-        expression.SetExprText("key + 1");
-        expression.SetExprTextVersion(1);
-        expression.AddDependencyColumnNames("key");
-        expression.AddDependencyColumnNames("other");
-        expression.SetStored(true);
-        expression.SetWritable(false);
+        const auto expression = MakeGeneratedExpression();
+        column.DefaultFromExpression.ConstructInPlace(expression);
         runtime.RunCall([&] { ss->AddIndexBuild(info); return true; });
         for (auto state : {TIndexBuildInfo::EState::Filling, TIndexBuildInfo::EState::Done,
                            TIndexBuildInfo::EState::Cancelled, TIndexBuildInfo::EState::Rejected}) {
@@ -99,15 +212,7 @@ Y_UNIT_TEST_SUITE(IndexBuildInfoTest) {
                 UNIT_ASSERT_VALUES_EQUAL(operation.column_size(), 1);
                 const auto& actual = operation.column(0);
                 UNIT_ASSERT_C(actual.has_default_from_expression(), actual.DebugString());
-                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().SerializeAsString(), expression.SerializeAsString());
-                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().GetExprText(), "key + 1");
-                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().GetExprTextVersion(), 1);
-                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().DependencyColumnNamesSize(), 2);
-                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().GetDependencyColumnNames(0), "key");
-                UNIT_ASSERT_VALUES_EQUAL(actual.default_from_expression().GetDependencyColumnNames(1), "other");
-                UNIT_ASSERT(actual.default_from_expression().GetStored());
-                UNIT_ASSERT(actual.default_from_expression().HasWritable());
-                UNIT_ASSERT(!actual.default_from_expression().GetWritable());
+                UNIT_ASSERT(NProtoBuf::util::MessageDifferencer::Equals(actual.default_from_expression(), expression));
                 UNIT_ASSERT_VALUES_EQUAL(actual.GetColumnName(), "generated");
                 UNIT_ASSERT_VALUES_EQUAL(actual.GetColumnId(), 7);
                 UNIT_ASSERT(actual.GetNotNull());

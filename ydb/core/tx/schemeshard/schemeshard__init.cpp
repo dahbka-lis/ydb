@@ -5446,12 +5446,18 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                     });
 
                     if (buildInfo->IsBuildColumns()) {
-                        if (!Self->PathsById.contains(buildInfo->TablePathId)) {
+                        const bool hasSavedTarget = buildInfo->ExpectedTableSchemaVersion && !buildInfo->TargetName.empty();
+                        // Finished guarded builds retain their settings even after the source table is removed.
+                        if (!Self->PathsById.contains(buildInfo->TablePathId)
+                            && !(hasSavedTarget && buildInfo->IsFinished()))
+                        {
                             buildInfo->IsBroken = true;
                             buildInfo->AddIssue(TStringBuilder() << "Table path id not found: " << buildInfo->TablePathId.ToString());
                         }
 
-                        buildInfo->TargetName = TPath::Init(buildInfo->TablePathId, Self).PathString();
+                        if (!hasSavedTarget) {
+                            buildInfo->TargetName = TPath::Init(buildInfo->TablePathId, Self).PathString();
+                        }
                     }
 
                     // Note: broken build are also added to IndexBuilds

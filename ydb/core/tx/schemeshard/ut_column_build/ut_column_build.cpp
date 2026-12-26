@@ -88,12 +88,15 @@ Y_UNIT_TEST_SUITE(ColumnBuildTest) {
             }
         }
         UNIT_ASSERT_VALUES_EQUAL(tableNames.at(42), "TxInFlightV2");
+        UNIT_ASSERT_VALUES_EQUAL(tableNames.at(69), "IndexBuild");
         UNIT_ASSERT_VALUES_EQUAL(tableNames.at(107), "BuildColumnOperationSettings");
         const auto check = [&](const TString& name, ui32 id, ui32 type) {
             UNIT_ASSERT_VALUES_EQUAL(columns.at(name).first, id);
             UNIT_ASSERT_VALUES_EQUAL(columns.at(name).second, type);
         };
         check("TxInFlightV2.BuildColumnId", 19, NScheme::NTypeIds::Uint32);
+        check("IndexBuild.ExpectedTableSchemaVersion", 64, NScheme::NTypeIds::Uint64);
+        check("IndexBuild.ColumnBuildTargetName", 65, NScheme::NTypeIds::Utf8);
         check("BuildColumnOperationSettings.DefaultFromExpression", 9, NScheme::NTypeIds::String);
         check("BuildColumnOperationSettings.BuildColumnId", 10, NScheme::NTypeIds::Uint32);
         check("BuildColumnOperationSettings.GeneratedProgram", 11, NScheme::NTypeIds::String);

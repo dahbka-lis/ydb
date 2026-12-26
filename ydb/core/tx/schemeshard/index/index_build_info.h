@@ -197,8 +197,6 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
             return !DefaultFromSequence.empty();
         }
 
-        bool FillAlterColumnDescription(NKikimrSchemeOp::TColumnDescription& column) const;
-
         void SerializeToProto(NKikimrIndexBuilder::TColumnBuildSetting* setting, const TString& tablePath) const {
             setting->SetColumnName(ColumnName);
             if (ColumnId) {
