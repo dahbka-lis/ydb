@@ -4233,7 +4233,8 @@ public:
         case TIndexBuildInfo::EState::Cancellation_Applying:
         case TIndexBuildInfo::EState::Rejection_Applying: {
             const bool globalSyncRebuild = buildInfo.IsGlobalSyncRebuild();
-            const bool cleanupTxInFlight = globalSyncRebuild && Self->Operations.contains(buildInfo.ApplyTxId);
+            const bool cleanupTxInFlight = globalSyncRebuild
+                && (Self->Operations.contains(buildInfo.ApplyTxId) || Self->Publications.contains(buildInfo.ApplyTxId));
             // An operation may have finished before its proposal result was recorded.
             const bool resourcesAlreadyGone = globalSyncRebuild && !cleanupTxInFlight
                 && buildInfo.ApplyTxStatus == NKikimrScheme::StatusSuccess && !HasRebuildCleanupResources(Self, buildInfo);
@@ -5570,9 +5571,6 @@ public:
                 && !Self->Operations.contains(txId) && Self->HasTableSnapshot(buildInfo.TablePathId, buildInfo.InitiateTxId)
                 && HasOwnedRebuildReplacement(Self, buildInfo);
             buildInfo.InitiateTxStatus = recovered ? NKikimrScheme::StatusAccepted : record.GetStatus();
-            if (recovered) {
-                buildInfo.InitiateTxDone = true;
-            }
             Self->PersistBuildIndexInitiateTx(db, buildInfo);
             if (recovered) {
                 break;
@@ -5640,11 +5638,10 @@ public:
                 return true;
             }
 
-            // Resubmitting a completed Apply or Move can fail after its effects are durable.
+            // Durable effects recover acceptance. Completion still waits for publication.
             if (buildInfo.IsGlobalSyncRebuild() && record.GetStatus() != NKikimrScheme::StatusAccepted
                 && !Self->Operations.contains(txId) && HasCompletedRebuildApply(Self, buildInfo)) {
                 buildInfo.ApplyTxStatus = NKikimrScheme::StatusAccepted;
-                buildInfo.ApplyTxDone = true;
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
             } else if (shouldRetry()) {
                 ResetApplyTx(Self, db, buildInfo);
@@ -5666,13 +5663,14 @@ public:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
-            const auto status = record.GetStatus();
             const bool globalSyncRebuild = buildInfo.IsGlobalSyncRebuild();
             if (globalSyncRebuild && buildInfo.ApplyTxStatus == NKikimrScheme::StatusAccepted) {
                 return true;
             }
 
-            if (shouldRetry()) {
+            const auto status = globalSyncRebuild && Self->Publications.contains(txId)
+                ? NKikimrScheme::StatusAccepted : record.GetStatus();
+            if (status != NKikimrScheme::StatusAccepted && shouldRetry()) {
                 ResetApplyTx(Self, db, buildInfo);
                 break;
             }
@@ -5682,7 +5680,9 @@ public:
             if (status == NKikimrScheme::StatusAccepted || !globalSyncRebuild) {
                 buildInfo.ApplyTxStatus = status;
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
-                ifErrorMoveTo(unlocking);
+                if (status != NKikimrScheme::StatusAccepted) {
+                    ifErrorMoveTo(unlocking);
+                }
                 break;
             }
 

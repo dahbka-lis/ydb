@@ -9,6 +9,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_board/events.h>
+#include <ydb/core/tx/scheme_board/events_schemeshard.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
@@ -1903,6 +1904,82 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         UNIT_ASSERT(!test.SchemeShard->TxIdToIndexBuilds.contains(TTxId(cleanupTxId)));
         unlock.Stop().Unblock();
         test.FinishCleanupAndCheck(TIndexBuildInfo::EState::Cancelled);
+    }
+
+    void CheckGlobalSyncRebuildWaitsForPublicationAfterRestart(bool cancel) {
+        TGlobalSyncRebuildCleanupTest test;
+        auto& runtime = test.Runtime;
+        if (cancel) {
+            test.StartCancellation();
+        } else {
+            StartGlobalSyncRebuild(runtime, test.BuildId);
+            test.WaitForProposal(NKikimrSchemeOp::ESchemeOpMoveIndex);
+        }
+
+        const auto txId = test.Build().ApplyTxId;
+        const auto tableId = test.Build().TablePathId;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> accepted(runtime, [txId](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.GetTxId() == ui64(txId) && record.GetStatus() == NKikimrScheme::StatusAccepted;
+        });
+        TBlockEvents<NSchemeBoard::NSchemeshardEvents::TEvUpdateAck> publication(runtime, [txId, tableId](const auto& ev) {
+            return ev->Cookie == ui64(txId) && ev->Get()->GetPathId() == tableId;
+        });
+        TBlockEvents<TEvPrivate::TEvProgressOperation> beforeBarrier(runtime, [&](const auto& ev) {
+            const auto& progress = *ev->Get();
+            if (cancel || progress.TxId != ui64(txId)) {
+                return false;
+            }
+            const auto* part = test.SchemeShard->FindTx(TOperationId(txId, progress.TxPartId));
+            return part && part->TxType == TTxState::TxUpdateMainTableOnIndexMove && part->State == TTxState::DeletePathBarrier;
+        });
+        test.Proposals.Stop().Unblock();
+        if (!cancel) {
+            runtime.WaitFor("planned MoveIndex before rename barrier", [&] { return !beforeBarrier.empty(); }, TDuration::Seconds(30));
+            beforeBarrier.clear();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+            beforeBarrier.Stop().Unblock();
+        }
+        runtime.WaitFor("local completion with pending publication", [&] {
+            return !accepted.empty() && test.SchemeShard->Publications.contains(txId);
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(!test.SchemeShard->Operations.contains(txId));
+        accepted.Stop();
+        accepted.clear();
+
+        bool subscribed = false;
+        auto observer = runtime.AddObserver<TEvSchemeShard::TEvNotifyTxCompletionRegistered>([&](const auto& ev) {
+            subscribed |= ev->Get()->Record.GetTxId() == ui64(txId);
+        });
+        auto unlock = BlockIndexBuildUnlock(runtime, test.BuildId);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("publication subscription or unlock", [&] {
+            return subscribed || !unlock.empty();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(subscribed);
+        UNIT_ASSERT(unlock.empty());
+        UNIT_ASSERT(test.SchemeShard->LockedPaths.contains(tableId));
+        UNIT_ASSERT_VALUES_EQUAL(test.Build().ApplyTxId, txId);
+        UNIT_ASSERT(!test.Build().ApplyTxDone);
+
+        publication.Stop().Unblock();
+        unlock.Stop().Unblock();
+        if (cancel) {
+            test.FinishCleanupAndCheck(TIndexBuildInfo::EState::Cancelled);
+        } else {
+            test.Env.TestWaitNotification(runtime, test.BuildId);
+            UNIT_ASSERT_VALUES_EQUAL(test.Build().State, TIndexBuildInfo::EState::Done);
+            UNIT_ASSERT(!test.SchemeShard->LockedPaths.contains(tableId));
+            UNIT_ASSERT_UNEQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), test.OriginalImplId);
+        }
+    }
+
+    Y_UNIT_TEST(GlobalSyncRebuildWaitsForMovePublicationAfterRestart) {
+        CheckGlobalSyncRebuildWaitsForPublicationAfterRestart(false);
+    }
+
+    Y_UNIT_TEST(GlobalSyncRebuildCleanupWaitsForPublicationAfterRestart) {
+        CheckGlobalSyncRebuildWaitsForPublicationAfterRestart(true);
     }
 
     Y_UNIT_TEST(RebuildGlobalSyncIgnoresCompletedPhaseRepliesDuringBackfill) {

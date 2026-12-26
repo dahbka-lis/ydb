@@ -2,6 +2,7 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/persqueue/writer/writer.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
+#include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
@@ -272,11 +273,6 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         backfill.Stop().Unblock();
 
         WaitForIndexBuildEvent(runtime, "rebuild publication", publish, rebuild);
-        if (!StreamWrite) {
-            publish.clear();
-            RestartSchemeShardAndSyncCache(runtime, TablePath);
-            runtime.WaitFor("replayed rebuild publication", [&] { return !publish.empty(); });
-        }
 
         UNIT_ASSERT_VALUES_EQUAL(test.DescribeIndexTable().GetPathId(), originalId);
         UNIT_ASSERT_VALUES_EQUAL(test.ReadCreateQuery(), originalDdl);
@@ -290,7 +286,39 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         UNIT_ASSERT_STRING_CONTAINS(privateView.GetIssues().ToString(), "is not ready to use");
 
         test.Execute(R"(UPDATE TestTable SET Tag = 30u, Value = "late" WHERE Key = 5u;)");
-        publish.Stop().Unblock();
+        if constexpr (StreamWrite) {
+            publish.Stop().Unblock();
+        } else {
+            const auto moveId = publish.front()->Get()->Record.GetTxId();
+            NKikimrTxDataShard::TFlatSchemeTransaction latestMove;
+            TBlockEvents<TEvDataShard::TEvProposeTransaction> shardMove(runtime, [&](const auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (record.GetTxId() != moveId || record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
+                    return false;
+                }
+                NKikimrTxDataShard::TFlatSchemeTransaction tx;
+                UNIT_ASSERT(tx.ParseFromString(record.GetTxBody()));
+                if (!tx.HasMoveIndex()) {
+                    return false;
+                }
+                if (tx.GetSeqNo().GetGeneration() > latestMove.GetSeqNo().GetGeneration()) {
+                    latestMove.Swap(&tx);
+                }
+                return true;
+            });
+            Y_DEFER { shardMove.Stop().Unblock(); };
+            publish.Stop().Unblock();
+            WaitForIndexBuildEvent(runtime, "MoveIndex proposal to DataShard", shardMove, rebuild);
+            const auto beforeRestart = latestMove;
+            shardMove.clear();
+            RestartSchemeShardAndSyncCache(runtime, TablePath);
+            runtime.WaitFor("MoveIndex proposal after restart", [&] {
+                return latestMove.GetSeqNo().GetGeneration() > beforeRestart.GetSeqNo().GetGeneration();
+            }, TDuration::Seconds(30));
+            UNIT_ASSERT(latestMove.GetMoveIndex().HasDstState());
+            UNIT_ASSERT_VALUES_EQUAL(latestMove.GetMoveIndex().GetDstState(), NKikimrSchemeOp::EIndexStateReady);
+            UNIT_ASSERT_VALUES_EQUAL(latestMove.GetMoveIndex().SerializeAsString(), beforeRestart.GetMoveIndex().SerializeAsString());
+        }
 
         const auto result = runtime.WaitFuture(rebuild);
         if (StreamWrite) {
