@@ -2580,6 +2580,10 @@ public:
     TBuildIndexScanManager& GetBuildIndexScanManager() { return BuildIndexScanManager; }
     const TBuildIndexScanManager& GetBuildIndexScanManager() const { return BuildIndexScanManager; }
 
+    void ClearPendingBuildIndexFinalResponse(ui64 buildId) {
+        PendingBuildIndexFinalResponses.erase(buildId);
+    }
+
     void CleanupBuildIndexScan(ui32 localTid, ui64 buildId, TTransactionContext& txc);
 
     TCdcStreamHeartbeatManager& GetCdcStreamHeartbeatManager() { return CdcStreamHeartbeatManager; }
