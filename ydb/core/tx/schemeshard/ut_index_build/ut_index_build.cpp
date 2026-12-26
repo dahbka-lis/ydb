@@ -19,6 +19,7 @@
 #include <ydb/library/aclib/aclib.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/scope.h>
 
 using namespace NKikimr;
 using namespace NSchemeShard;
@@ -1780,6 +1781,25 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
             Proposals.pop_front();
         }
 
+        void RejectCleanupAndCheckRetry(NKikimrScheme::EStatus status, TDuration expectedDelay) {
+            const auto operation = Proposals.front()->Get()->Record.GetTransaction(0).GetOperationType();
+            TVector<TDuration> delays;
+            TTestActorRuntimeBase::TScheduledEventFilter previousFilter;
+            previousFilter = Runtime.SetScheduledEventFilter([&](auto& runtime, TAutoPtr<IEventHandle>& ev, TDuration delay, TInstant& deadline) {
+                if (ev->GetTypeRewrite() == TEvPrivate::TEvRetryIndexBuildCleanup::EventType
+                    && ev->Get<TEvPrivate::TEvRetryIndexBuildCleanup>()->BuildId == TIndexBuildId(BuildId)) {
+                    delays.push_back(delay);
+                }
+                return previousFilter(runtime, ev, delay, deadline);
+            });
+            Y_DEFER { Runtime.SetScheduledEventFilter(previousFilter); };
+
+            RejectProposal(status);
+            WaitForProposal(operation);
+            UNIT_ASSERT_VALUES_EQUAL(delays.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(delays.front(), expectedDelay);
+        }
+
         void CheckResourcesHeld(bool hasBuildSnapshot) const {
             const auto& build = Build();
             UNIT_ASSERT_VALUES_EQUAL(SchemeShard->LockedPaths.at(build.TablePathId), build.LockTxId);
@@ -1812,10 +1832,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         for (ui64 seconds : {1, 2, 4, 8, 16, 30, 30}) {
             test.CheckResourcesHeld(false);
             const auto failedTxId = test.Build().ApplyTxId;
-            const auto failedAt = test.Runtime.GetCurrentTime();
-            test.RejectProposal(NKikimrScheme::StatusResourceExhausted);
-            test.WaitForProposal(NKikimrSchemeOp::ESchemeOpDropIndex);
-            UNIT_ASSERT_VALUES_EQUAL(test.Runtime.GetCurrentTime() - failedAt, TDuration::Seconds(seconds));
+            test.RejectCleanupAndCheckRetry(NKikimrScheme::StatusResourceExhausted, TDuration::Seconds(seconds));
             UNIT_ASSERT_UNEQUAL(test.Build().ApplyTxId, failedTxId);
             UNIT_ASSERT(!test.SchemeShard->TxIdToIndexBuilds.contains(failedTxId));
         }
@@ -1841,10 +1858,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
 
         test.WaitForProposal(NKikimrSchemeOp::ESchemeOpCancelIndexBuild);
         const auto issue = test.Build().GetIssue();
-        const auto failedAt = test.Runtime.GetCurrentTime();
-        test.RejectProposal(NKikimrScheme::StatusInvalidParameter);
-        test.WaitForProposal(NKikimrSchemeOp::ESchemeOpCancelIndexBuild);
-        UNIT_ASSERT_VALUES_EQUAL(test.Runtime.GetCurrentTime() - failedAt, TDuration::Seconds(30));
+        test.RejectCleanupAndCheckRetry(NKikimrScheme::StatusInvalidParameter, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(test.Build().GetIssue(), issue);
         test.CheckResourcesHeld(true);
 
@@ -1960,15 +1974,20 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
             runtime.WaitFor("other table lock at planning", [&] { return !competingPlan.empty(); });
         }
 
+        TWaitForFirstEvent<TEvSchemeShard::TEvModifySchemeTransaction> initiate(runtime, [buildId](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).HasInitiateIndexBuild();
+        });
         RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
+        if (lockPhase) {
+            initiate.Wait();
+            competingPlan.Stop().Unblock();
+            env.TestWaitNotification(runtime, competingLock);
+        }
         env.TestWaitNotification(runtime, buildId);
         const auto build = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, build.DebugString());
         UNIT_ASSERT_UNEQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), originalId);
-        if (lockPhase) {
-            competingPlan.Stop().Unblock();
-            env.TestWaitNotification(runtime, competingLock);
-        }
     }
 
     Y_UNIT_TEST(RebuildGlobalSyncRecoversCompletedLockAtInFlightLimit) {

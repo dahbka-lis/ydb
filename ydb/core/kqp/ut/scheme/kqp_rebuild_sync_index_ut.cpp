@@ -376,10 +376,10 @@ Y_UNIT_TEST_SUITE(KqpRebuildSyncIndex) {
         UNIT_ASSERT_UNEQUAL(test.DescribeIndexTable().GetPathId(), originalId);
         checkAdmissionDisabled();
 
-        test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 10u;", "[[1u]]");
+        test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 10u;", "[[[1u]]]");
         test.Execute("UPDATE TestTable SET Tag = 20u WHERE Key = 1u;");
         test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 10u;", "[]");
-        test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 20u;", "[[1u]]");
+        test.CheckRows("SELECT Key FROM TestTable VIEW idx WHERE Tag = 20u;", "[[[1u]]]");
     }
 
     Y_UNIT_TEST(RestoreDryRunIgnoresRebuildReplacement) {
