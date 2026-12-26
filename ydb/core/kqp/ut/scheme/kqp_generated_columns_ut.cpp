@@ -1848,23 +1848,21 @@ Y_UNIT_TEST_SUITE(GeneratedStored) {
         }
 
         struct TIncompleteDump {
-            std::string MissingColumn;
             std::string IncludedColumn;
             std::string Csv;
         };
         const TIncompleteDump incompleteDumps[] = {
-            {"g", "h", "1,100,102\n2,200,202\n"},
-            {"h", "g", "1,100,101\n2,200,201\n"},
+            {"h", "1,100,102\n2,200,202\n"},
+            {"g", "1,100,101\n2,200,201\n"},
         };
         const std::string readRows = "SELECT k,a,g,h,v FROM Target ORDER BY k;";
         NYdb::NImport::TImportClient importer(kikimr.GetDriver());
-        for (const auto& [missingColumn, includedColumn, csv] : incompleteDumps) {
+        for (const auto& [includedColumn, csv] : incompleteDumps) {
             const auto result = importer.ImportData("/Root/Target", csv,
                 NYdb::NImport::TImportYdbDumpDataSettings().AppendColumns("k").AppendColumns("a")
                     .AppendColumns(includedColumn)).GetValueSync();
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Missing STORED generated column");
-            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "'" + missingColumn + "'");
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SCHEME_ERROR, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "values for all STORED generated columns");
 
             CompareYson("[[1;[10];[11];[12];[13]]]", FormatResultSetYson(exec(readRows).GetResultSet(0)));
         }
