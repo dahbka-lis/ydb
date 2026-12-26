@@ -1144,9 +1144,9 @@ static bool HasCompletedRebuildApply(TSchemeShard* ss, const TIndexBuildInfo& bu
     return !ss->HasTableSnapshot(buildInfo.TablePathId, buildInfo.InitiateTxId) && HasOwnedRebuildReplacement(ss, buildInfo);
 }
 
-static bool IsCompletedRebuildTransaction(const TIndexBuildInfo& buildInfo, TTxId txId) {
+static bool IsObsoleteRebuildTxReply(const TIndexBuildInfo& buildInfo, TTxId txId) {
     return buildInfo.IsGlobalSyncRebuild() && ((txId == buildInfo.LockTxId && buildInfo.LockTxDone)
-        || (txId == buildInfo.InitiateTxId && buildInfo.InitiateTxDone)
+        || (txId == buildInfo.InitiateTxId && (buildInfo.InitiateTxDone || buildInfo.State != TIndexBuildInfo::EState::Initiating))
         || (txId == buildInfo.ApplyTxId && buildInfo.ApplyTxDone)
         || (txId == buildInfo.UnlockTxId && buildInfo.UnlockTxDone));
 }
@@ -5274,7 +5274,7 @@ public:
 
         BuildId = *buildIdPtr;
         auto& buildInfo = *Self->IndexBuilds.at(BuildId);
-        if (IsCompletedRebuildTransaction(buildInfo, txId)) {
+        if (IsObsoleteRebuildTxReply(buildInfo, txId)) {
             return true;
         }
         YDB_LOG_INFO(LogPrefix << "TTxReply : TEvNotifyTxCompletionResult",
@@ -5428,7 +5428,7 @@ public:
         // We need this because we use buildInfo after EraseBuildInfo
         auto buildInfoPin = Self->IndexBuilds.at(BuildId);
         auto& buildInfo = *buildInfoPin;
-        if (IsCompletedRebuildTransaction(buildInfo, txId)) {
+        if (IsObsoleteRebuildTxReply(buildInfo, txId)) {
             return true;
         }
         YDB_LOG_INFO(LogPrefix << "TTxReply : TEvModifySchemeTransactionResult",

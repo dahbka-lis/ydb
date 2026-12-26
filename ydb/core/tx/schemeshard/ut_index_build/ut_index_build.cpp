@@ -1384,7 +1384,20 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         };
 
         setFreezeState(NKikimrSchemeOp::EFreezeState::Freeze);
-        const auto rejected = RebuildGlobalSyncIndex(runtime, env, ++txId);
+        const auto buildId = ++txId;
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> refusal(runtime, [buildId](const auto& ev) {
+            return ev->Cookie == buildId && ev->Get()->Record.GetStatus() == NKikimrScheme::StatusPreconditionFailed;
+        });
+        StartGlobalSyncRebuild(runtime, buildId);
+        runtime.WaitFor("rebuild initiation refusal", [&] { return !refusal.empty(); }, TDuration::Seconds(30));
+        auto duplicate = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>();
+        duplicate->Record = refusal.front()->Get()->Record;
+        const auto schemeShardActor = refusal.front()->GetRecipientRewrite();
+        refusal.Stop().Unblock();
+        runtime.Send(new IEventHandle(schemeShardActor, schemeShardActor, duplicate.Release(), 0, buildId), 0, true);
+        env.TestWaitNotification(runtime, buildId);
+
+        const auto rejected = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, rejected.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "cannot replace a frozen implementation table");
         UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
@@ -1397,6 +1410,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
 
     Y_UNIT_TEST(RebuildGlobalSyncAtPathDepthLimit) {
         TTestBasicRuntime runtime;
+        UNIT_ASSERT_C(!rejected.DebugString().Contains("Unhandled exception"), rejected.DebugString());
         TTestEnv env(runtime);
         ui64 txId = 100;
         TSchemeLimits limits;
