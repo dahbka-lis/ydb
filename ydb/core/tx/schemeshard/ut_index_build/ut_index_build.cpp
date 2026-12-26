@@ -1312,12 +1312,12 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         ShadowDataClearedAfterReboot(NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique);
     }
 
-    void CreateGlobalSyncRebuildTestTable(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId) {
+    void CreateGlobalSyncRebuildTestTable(TTestBasicRuntime& runtime, TTestEnv& env, ui64& txId, TStringBuf indexImplSettings = {}) {
         auto config = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         config->Record.MutableConfig()->MutableFeatureFlags()->SetEnableRebuildGlobalSyncIndexes(true);
         SetConfig(runtime, TTestTxConfig::SchemeShard, std::move(config));
 
-        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", TStringBuilder() << R"(
             TableDescription {
               Name: "Table"
               Columns { Name: "key" Type: "Uint32" }
@@ -1328,6 +1328,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
               Name: "Index"
               Type: EIndexTypeGlobal
               KeyColumnNames: ["value"]
+        )" << indexImplSettings << R"(
             }
         )");
         env.TestWaitNotification(runtime, txId);
@@ -1368,10 +1369,19 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         TTestEnv env(runtime);
         const auto schemeShard = TTestTxConfig::SchemeShard;
         ui64 txId = 100;
-        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId, R"(
+            IndexImplTableDescriptions {
+                SplitBoundary { KeyPrefix { Tuple { Optional { Text: "middle" } } } }
+                PartitionConfig { PartitioningPolicy { MinPartitionsCount: 2 MaxPartitionsCount: 7 } }
+            }
+        )");
         runtime.GetAppData().AdministrationAllowedSIDs = {"admin@builtin"};
 
-        const auto sourceId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+        const auto source = DescribeGlobalSyncImplTable(runtime);
+        const auto& original = source.GetPathDescription();
+        UNIT_ASSERT_VALUES_EQUAL(original.TablePartitionsSize(), 2);
+        UNIT_ASSERT(!original.GetTablePartitions(0).GetEndOfRangeKeyPrefix().empty());
+        const auto sourceId = source.GetPathId();
         const auto setFreezeState = [&](NKikimrSchemeOp::EFreezeState state) {
             auto* request = AlterTableRequest(++txId, "/MyRoot/Table/Index", R"(Name: "indexImplTable")");
             request->Record.SetUserToken(NACLib::TUserToken("admin@builtin", {}).SerializeAsString());
@@ -1400,25 +1410,40 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         const auto rejected = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
         UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, rejected.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "cannot replace a frozen implementation table");
+        UNIT_ASSERT_C(!rejected.DebugString().Contains("Unhandled exception"), rejected.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
 
         setFreezeState(NKikimrSchemeOp::EFreezeState::Unfreeze);
         const auto rebuilt = RebuildGlobalSyncIndex(runtime, env, ++txId);
         UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
-        UNIT_ASSERT_UNEQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+        const auto replacement = DescribeGlobalSyncImplTable(runtime);
+        const auto& current = replacement.GetPathDescription();
+        UNIT_ASSERT_UNEQUAL(replacement.GetPathId(), sourceId);
+        UNIT_ASSERT_VALUES_EQUAL(current.TablePartitionsSize(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(current.GetTablePartitions(0).GetEndOfRangeKeyPrefix(), original.GetTablePartitions(0).GetEndOfRangeKeyPrefix());
+        UNIT_ASSERT_VALUES_EQUAL(current.GetTable().GetPartitionConfig().GetPartitioningPolicy().GetMaxPartitionsCount(), 7);
     }
 
     Y_UNIT_TEST(RebuildGlobalSyncAtPathDepthLimit) {
         TTestBasicRuntime runtime;
-        UNIT_ASSERT_C(!rejected.DebugString().Contains("Unhandled exception"), rejected.DebugString());
         TTestEnv env(runtime);
         ui64 txId = 100;
         TSchemeLimits limits;
         limits.MaxDepth = 2;
+        limits.MaxTableIndices = 1;
         SetSchemeshardSchemaLimits(runtime, limits);
         CreateGlobalSyncRebuildTestTable(runtime, env, txId);
 
         const auto sourceId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+        limits.MaxChildrenInDir = 1;
+        SetSchemeshardSchemaLimits(runtime, limits);
+        const auto rejected = RebuildGlobalSyncIndex(runtime, env, ++txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rejected.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_REJECTED, rejected.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "children count limit exceeded");
+        UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+
+        limits.MaxChildrenInDir = 2;
+        SetSchemeshardSchemaLimits(runtime, limits);
         const auto rebuilt = RebuildGlobalSyncIndex(runtime, env, ++txId);
         UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
         UNIT_ASSERT_UNEQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
@@ -1809,7 +1834,15 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
             });
             Y_DEFER { Runtime.SetScheduledEventFilter(previousFilter); };
 
+            TBlockEvents<TEvPrivate::TEvRetryIndexBuildCleanup> retry(Runtime, [this](const auto& ev) {
+                return ev->Get()->BuildId == TIndexBuildId(BuildId);
+            });
             RejectProposal(status);
+            Runtime.WaitFor("cleanup retry timer or new proposal", [&] { return !retry.empty() || !Proposals.empty(); });
+            UNIT_ASSERT(Proposals.empty());
+            UNIT_ASSERT_VALUES_EQUAL(Build().ApplyTxId, InvalidTxId);
+            UNIT_ASSERT(!Build().TxIdAllocationRequested);
+            retry.Stop().Unblock();
             WaitForProposal(operation);
             UNIT_ASSERT_VALUES_EQUAL(delays.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(delays.front(), expectedDelay);
@@ -1887,6 +1920,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         const auto failedTxId = test.Build().ApplyTxId;
         test.RejectProposal(NKikimrScheme::StatusResourceExhausted);
         test.Runtime.WaitFor("scheduled cleanup retry", [&] { return !retry.empty(); });
+        UNIT_ASSERT(test.Proposals.empty());
         test.CheckResourcesHeld(true);
 
         RebootTablet(test.Runtime, TTestTxConfig::SchemeShard, test.Runtime.AllocateEdgeActor());
@@ -2039,7 +2073,7 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         ui64 completedTxId = 0;
         auto observeProposals = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
             const auto& record = ev->Get()->Record;
-            if (ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).GetOperationType() == phase) {
+            if (!completedTxId && ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).GetOperationType() == phase) {
                 completedTxId = record.GetTxId();
             }
         });
@@ -2069,9 +2103,17 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
             const auto& record = ev->Get()->Record;
             return ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).HasInitiateIndexBuild();
         });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> replay(runtime, [lockPhase, buildId, completedTxId](const auto& ev) {
+            return lockPhase && ev->Cookie == buildId && ev->Get()->Record.GetTxId() == completedTxId;
+        });
         RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
         if (lockPhase) {
-            initiate.Wait();
+            runtime.WaitFor("replayed lock result", [&] { return !replay.empty(); }, TDuration::Seconds(30));
+            const auto& result = replay.front()->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NKikimrScheme::StatusResourceExhausted, result.DebugString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetReason(), "TxCreateLock");
+            replay.Stop().Unblock();
+            initiate.Wait(TDuration::Seconds(30));
             competingPlan.Stop().Unblock();
             env.TestWaitNotification(runtime, competingLock);
         }
